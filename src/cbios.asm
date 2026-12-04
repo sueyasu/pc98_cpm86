@@ -31,7 +31,7 @@ physbuf         equ BIOS_WORK_BASE + 0x080   ; 512 bytes
 stack_space     equ BIOS_WORK_BASE + 0x280   ; 256 bytes
 stack_top       equ BIOS_WORK_BASE + 0x380
 
-; physbuf on GVRAM
+; Resident scratch state in ordinary RAM
 rw_write        equ physbuf + 0x00
 win_slot        equ physbuf + 0x01
 win_seg         equ physbuf + 0x02
@@ -53,6 +53,7 @@ io_retry        equ physbuf + 0x13
 io_cx           equ physbuf + 0x14
 io_head         equ physbuf + 0x16
 io_sector       equ physbuf + 0x17
+cache_dma_seg   equ physbuf + 0x18   ; set by init_mrt after HDD discovery
 
 ; HDD discovery scratch is INIT-only and reuses dirbuf before CCP/BDOS starts.
 hdd_heap_next   equ dirbuf + 0x00
@@ -106,6 +107,7 @@ CM_DIRTY         equ 6
 CM_DIRTY_HI      equ 8
 CACHE_SLOTS      equ 8
 CACHE_HDD_WINDOW equ 17
+CACHE_DMA_PARAS  equ CACHE_HDD_WINDOW * 512 / 16
 HDD_REMOUNT_OFS  equ 0x3DD0
 FDD_DAUA_OFS    equ 0x3DD4
 CACHE_SYNC_OFS  equ 0x3DD8
@@ -399,7 +401,10 @@ init_mrt:
     inc ax                       ; 1..5
     mov cl, 13                   ; * 2000h paragraphs (=128 KiB)
     shl ax, cl
-    mov dx, ax                   ; DX = top segment
+    ; Reserve the last 8704 bytes of conventional RAM. SW3 RAM tops
+    ; are aligned to 128 KiB, so the entire buffer stays in one DMA page.
+    sub ax, CACHE_DMA_PARAS
+    mov dx, ax                   ; DX = exclusive TPA end / DMA buffer
 
     ; Convert the system-segment-relative HDD heap end to an absolute segment.
     ; hdd_heap_next is paragraph-aligned after every allocated HDD object.
@@ -416,6 +421,7 @@ init_mrt:
     cmp bx, dx
     jae .invalid
 
+    mov [cs:cache_dma_seg], dx
     mov [cs:mrt_base], bx
     mov ax, dx
     sub ax, bx
@@ -2205,15 +2211,11 @@ cache_io_run:
     mov [cs:io_cmd], ah
 
 .retry:
-    xor bx, bx
-    mov bl, [cs:io_slot]
-    shl bx, 1
-    mov ax, [cs:cache_slot_segs + bx]
-    xor bx, bx
-    mov bl, [cs:io_start]
-    mov cl, 5
-    shl bx, cl
-    add ax, bx
+    cmp byte [cs:io_write], 0
+    je .dma
+    call cache_copy_run
+.dma:
+    mov ax, [cs:cache_dma_seg]
     mov es, ax
     xor bp, bp
     xor bx, bx
@@ -2243,9 +2245,44 @@ cache_io_run:
     stc
     jmp .done
 .ok:
+    cmp byte [cs:io_write], 0
+    jne .success
+    call cache_copy_run
+.success:
     clc
 .done:
     ret
+
+; Copy exactly the requested sector run using CPU accesses only.
+; The BIOS transfer always uses conventional RAM; the GVRAM address
+; is never passed to INT 1Bh. Recompute the address after BIOS calls.
+cache_copy_run:
+    push ds
+    xor bx, bx
+    mov bl, [cs:io_slot]
+    shl bx, 1
+    mov ax, [cs:cache_slot_segs + bx]
+    xor bx, bx
+    mov bl, [cs:io_start]
+    mov cl, 5
+    shl bx, cl
+    add ax, bx
+    mov dx, [cs:cache_dma_seg]
+    cmp byte [cs:io_write], 0
+    jne .copy
+    xchg ax, dx
+.copy:
+    mov ds, ax
+    mov es, dx
+    xor si, si
+    xor di, di
+    mov ch, [cs:io_count]
+    xor cl, cl
+    cld
+    rep movsw
+    pop ds
+    ret
+
 
 ; Flush all eight independent drive windows.
 CACHE_SYNC:
